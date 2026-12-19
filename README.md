@@ -1,213 +1,296 @@
-import asyncio
-import json
+"""
+BTC signal bot: Binance -> RSI/EMA/MACD -> Telegram, tự ghi kết quả THẬT để thống kê win rate.
+
+Cài đặt:
+    pip install requests
+
+Chạy:
+    export TELEGRAM_TOKEN="123456:ABC..."     # lấy từ @BotFather
+    export TELEGRAM_CHAT_ID="-100xxxxxxxxxx"  # id kênh/nhóm/chat (bot phải là admin của kênh)
+    python btc_signal_bot.py
+
+Biến tùy chọn:
+    SYMBOL=BTCUSDT  INTERVAL=1m  HORIZON=5   (số nến chờ để chấm kết quả)
+    BINANCE_BASE=https://data-api.binance.vision   (nếu api.binance.com bị chặn ở vùng của bạn)
+
+Quy tắc chấm kết quả (cố định, không chỉnh sau khi biết kết quả):
+    - Tín hiệu phát ra lúc nến đóng cửa, giá vào = giá đóng cửa của nến đó.
+    - Sau HORIZON nến, so giá đóng cửa với giá vào.
+    - BUY thắng nếu giá cao hơn, SELL thắng nếu giá thấp hơn, bằng nhau = HÒA (không tính vào win rate).
+    - Chưa trừ phí/trượt giá. Win rate thực tế thường quanh 50%, đừng ngạc nhiên nếu vậy.
+"""
+
+import logging
+import os
 import sqlite3
-from datetime import datetime, timezone, timedelta
-import aiohttp
+import sys
+import time
 
-BOT_TOKEN = "9222742975:AAEfJ3QaK6ejwTh4X2PM_ZExUuG-pQJ3n-U"
-CHAT_ID = "@AIMRZERO_BOT"  # hoặc -100xxxxxxxxxx
-BASE_URL = f"https://api.telegram.org/bot9222742975:AAEfJ3QaK6ejwTh4X2PM_ZExUuG-pQJ3n-U/getMe"
+import requests
 
-SYMBOL = "BTCUSDT"
-CYCLE_SEC = 30
-STAKE = 1.0
-PAYOUT_RATE = 0.95
-BANNER_BUY = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
-BANNER_SELL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
-BANNER_WAIT = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
-VN_TZ = timezone(timedelta(hours=7))
+# ---------------------------------------------------------------- cấu hình
+TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+SYMBOL = os.getenv("SYMBOL", "BTCUSDT")
+INTERVAL = os.getenv("INTERVAL", "1m")
+HORIZON = int(os.getenv("HORIZON", "5"))
+BINANCE_BASE = os.getenv("BINANCE_BASE", "https://api.binance.com")
+DB_PATH = os.getenv("DB_PATH", "signals.db")
+POLL_SECONDS = 10
+CANDLE_LIMIT = 200
 
+INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000}[INTERVAL]
 
-def init_db(path="signals_30s.db"):
-    conn = sqlite3.connect(path)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            slot_id INTEGER PRIMARY KEY,
-            session_code INTEGER NOT NULL,
-            message_id INTEGER,
-            side TEXT NOT NULL,
-            entry_price REAL NOT NULL,
-            stake REAL NOT NULL,
-            settled INTEGER DEFAULT 0,
-            pnl REAL DEFAULT 0
-        )
-    """)
-    conn.commit()
-    return conn
+DISCLAIMER = (
+    "⚠️ Đây KHÔNG phải lời khuyên đầu tư. Chỉ là tín hiệu kỹ thuật tự động, "
+    "có thể sai. Giao dịch có rủi ro mất vốn."
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("btc-bot")
 
 
-def calc_rsi(prices, period=14):
-    if len(prices) < period + 1:
-        return 50.0
+# ---------------------------------------------------------------- chỉ báo
+def ema(values, period):
+    k = 2 / (period + 1)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+
+def rsi(closes, period=14):
+    """RSI kiểu Wilder. Trả về list cùng độ dài, phần đầu là None."""
+    out = [None] * len(closes)
+    if len(closes) <= period:
+        return out
     gains, losses = [], []
-    for i in range(1, len(prices)):
-        d = prices[i] - prices[i - 1]
-        gains.append(max(d, 0.0))
-        losses.append(max(-d, 0.0))
-    avg_g = sum(gains[-period:]) / period
-    avg_l = sum(losses[-period:]) / period
-    if avg_l == 0:
-        return 100.0
-    rs = avg_g / avg_l
-    return 100.0 - (100.0 / (1.0 + rs))
+    for i in range(1, period + 1):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    def calc(g, l):
+        return 100.0 if l == 0 else 100 - 100 / (1 + g / l)
+
+    out[period] = calc(avg_gain, avg_loss)
+    for i in range(period + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(d, 0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-d, 0)) / period
+        out[i] = calc(avg_gain, avg_loss)
+    return out
 
 
-def build_signal(prices, vol_bucket, vol_avg):
-    rsi = calc_rsi(prices, 14)
-    vol_ratio = round((vol_bucket / vol_avg) * 100) if vol_avg > 0 else 100
-
-    if rsi >= 58:
-        side, trend, banner = "MUA", "BULLISH", BANNER_BUY
-    elif rsi <= 42:
-        side, trend, banner = "BÁN", "BEARISH", BANNER_SELL
-    else:
-        side, trend, banner = "CHỜ", "SIDEWAYS", BANNER_WAIT
-
-    confidence = min(95, max(55, int(50 + abs(rsi - 50) * 1.8)))
-    return {
-        "price": prices[-1],
-        "rsi": round(rsi, 1),
-        "vol": vol_ratio,
-        "side": side,
-        "trend": trend,
-        "confidence": confidence,
-        "banner": banner,
-    }
+def macd(closes, fast=12, slow=26, signal=9):
+    ema_fast, ema_slow = ema(closes, fast), ema(closes, slow)
+    line = [a - b for a, b in zip(ema_fast, ema_slow)]
+    sig = ema(line, signal)
+    hist = [a - b for a, b in zip(line, sig)]
+    return line, sig, hist
 
 
-def calc_real_pnl(side: str, entry_price: float, close_price: float, stake: float) -> float:
-    if side == "CHỜ" or close_price == entry_price:
-        return 0.0
-    win = (side == "MUA" and close_price > entry_price) or (side == "BÁN" and close_price < entry_price)
-    return round(stake * PAYOUT_RATE if win else -stake, 2)
+def decide(closes):
+    """
+    Quy tắc đơn giản, minh bạch:
+      BUY : EMA9 cắt lên EMA21, MACD histogram > 0, RSI < 70
+      SELL: EMA9 cắt xuống EMA21, MACD histogram < 0, RSI > 30
+    Trả về (side | None, dict chỉ báo).
+    """
+    e9, e21 = ema(closes, 9), ema(closes, 21)
+    _, _, hist = macd(closes)
+    r = rsi(closes)
+    info = {"rsi": r[-1], "ema9": e9[-1], "ema21": e21[-1], "macd_hist": hist[-1]}
+    if r[-1] is None:
+        return None, info
+
+    crossed_up = e9[-2] <= e21[-2] and e9[-1] > e21[-1]
+    crossed_down = e9[-2] >= e21[-2] and e9[-1] < e21[-1]
+
+    if crossed_up and hist[-1] > 0 and r[-1] < 70:
+        return "BUY", info
+    if crossed_down and hist[-1] < 0 and r[-1] > 30:
+        return "SELL", info
+    return None, info
 
 
-async def tg_post(session, method, payload):
-    async with session.post(f"{BASE_URL}/{method}", json=payload, timeout=15) as r:
-        return await r.json()
+# ---------------------------------------------------------------- Binance
+def fetch_closed_candles():
+    """Lấy nến, bỏ nến cuối (đang chạy, chưa đóng). Trả về list (open_time, close, volume)."""
+    resp = requests.get(
+        f"{BINANCE_BASE}/api/v3/klines",
+        params={"symbol": SYMBOL, "interval": INTERVAL, "limit": CANDLE_LIMIT},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    rows = resp.json()[:-1]
+    return [(int(r[0]), float(r[4]), float(r[5])) for r in rows]
 
 
-async def fetch_current_price(session):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={SYMBOL}"
-    async with session.get(url, timeout=10) as r:
-        data = await r.json()
-        return float(data["price"])
-
-
-async def settle_and_open(session, conn, slot_id: int, price: float, prices: list, vols: list, base_code: int):
-    cur = conn.execute(
-        "SELECT slot_id, session_code, message_id, side, entry_price, stake "
-        "FROM sessions WHERE settled = 0 AND slot_id < ? ORDER BY slot_id DESC LIMIT 1",
-        (slot_id,),
-    ).fetchone()
-
-    if cur:
-        prev_slot, prev_code, prev_msg_id, prev_side, entry_px, stake = cur
-        pnl = calc_real_pnl(prev_side, entry_px, price, stake)
-        conn.execute(
-            "UPDATE sessions SET settled = 1, pnl = ? WHERE slot_id = ?",
-            (pnl, prev_slot),
-        )
-        conn.commit()
-
-        icon = "⚪" if prev_side == "CHỜ" else ("✅" if pnl > 0 else "❌")
-        sign = "+" if pnl > 0 else ""
-        text = (
-            f"Phiên {prev_code} {icon} {sign}{pnl:.2f}$ "
-            f"(Entry: {entry_px:.2f} → Exit: {price:.2f})"
-        )
-        payload = {"chat_id": CHAT_ID, "text": text}
-        if prev_msg_id:
-            payload["reply_to_message_id"] = prev_msg_id
-        await tg_post(session, "sendMessage", payload)
-
-    if conn.execute("SELECT 1 FROM sessions WHERE slot_id = ?", (slot_id,)).fetchone():
+# ---------------------------------------------------------------- Telegram
+def tg_send(text):
+    if not TOKEN or not CHAT_ID:
+        log.warning("Chưa cấu hình Telegram, chỉ in ra console:\n%s", text)
         return
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": text},
+            timeout=10,
+        )
+        if not r.ok:
+            log.error("Telegram lỗi: %s", r.text)
+    except requests.RequestException as e:
+        log.error("Không gửi được Telegram: %s", e)
 
-    total_rows = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-    session_code = base_code + total_rows + 1
-    vol_avg = sum(vols[-10:]) / max(1, len(vols[-10:]))
-    sig = build_signal(prices, vols[-1] if vols else 0.0, vol_avg)
 
-    now_vn = datetime.now(VN_TZ).strftime("%H:%M:%S")
-    dot = "🟢" if sig["side"] == "MUA" else ("🔴" if sig["side"] == "BÁN" else "🟡")
-    caption = (
-        f"{dot} <b>MR.ZERO AI TRADING</b>\n\n"
-        f"📊 Tỉ Giá: BTC/USDT | ⏱ Khung 30S\n"
-        f"🎯 Hãy Vào Lệnh : {sig['side']} {dot}\n"
-        f"💰 Số Tiền Vào Lệnh: {STAKE:.0f}$\n\n"
-        f"📈 Độ Tin Cậy: {sig['confidence']}%\n\n"
-        f"📉 RSI {sig['rsi']} | VOL IDX {sig['vol']}\n"
-        f"✅ Trạng Thái NĐT: {sig['trend']}\n"
-        f"⏳ Phiên Giao dịch: {now_vn} (#{session_code})"
+_update_offset = 0
+
+
+def tg_poll_commands():
+    """Trả lời /stats khi có người nhắn bot. (Không áp dụng cho channel post.)"""
+    global _update_offset
+    if not TOKEN:
+        return
+    try:
+        r = requests.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params={"offset": _update_offset, "timeout": 0},
+            timeout=10,
+        )
+        for upd in r.json().get("result", []):
+            _update_offset = upd["update_id"] + 1
+            text = (upd.get("message") or {}).get("text", "")
+            if text.startswith("/stats"):
+                tg_send(stats_text())
+    except Exception as e:  # noqa: BLE001
+        log.debug("poll lỗi: %s", e)
+
+
+# ---------------------------------------------------------------- lưu trữ
+def db_connect():
+    db = sqlite3.connect(DB_PATH)
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            candle_open_time INTEGER UNIQUE,
+            side TEXT, entry REAL, rsi REAL,
+            resolve_open_time INTEGER,
+            exit_price REAL, result TEXT   -- NULL = đang chờ; WIN / LOSS / DRAW
+        )"""
     )
-    res = await tg_post(
-        session,
-        "sendPhoto",
-        {
-            "chat_id": CHAT_ID,
-            "photo": sig["banner"],
-            "caption": caption,
-            "parse_mode": "HTML",
-        },
+    db.commit()
+    return db
+
+
+def stats_text(db=None):
+    own = db is None
+    db = db or db_connect()
+    wins, losses, draws, pending = (
+        db.execute("SELECT COUNT(*) FROM signals WHERE result='WIN'").fetchone()[0],
+        db.execute("SELECT COUNT(*) FROM signals WHERE result='LOSS'").fetchone()[0],
+        db.execute("SELECT COUNT(*) FROM signals WHERE result='DRAW'").fetchone()[0],
+        db.execute("SELECT COUNT(*) FROM signals WHERE result IS NULL").fetchone()[0],
     )
-    msg_id = res.get("result", {}).get("message_id")
-
-    conn.execute(
-        "INSERT INTO sessions (slot_id, session_code, message_id, side, entry_price, stake, settled) "
-        "VALUES (?, ?, ?, ?, ?, ?, 0)",
-        (slot_id, session_code, msg_id, sig["side"], price, STAKE),
+    if own:
+        db.close()
+    decided = wins + losses
+    rate = f"{wins / decided * 100:.1f}%" if decided else "chưa có dữ liệu"
+    return (
+        f"📊 THỐNG KÊ THẬT ({SYMBOL}, {INTERVAL}, chấm sau {HORIZON} nến)\n"
+        f"Thắng: {wins} | Thua: {losses} | Hòa: {draws} | Đang chờ: {pending}\n"
+        f"Win rate: {rate} (trên {decided} lệnh đã chốt)\n"
+        f"Chưa tính phí/trượt giá.\n\n{DISCLAIMER}"
     )
-    conn.commit()
 
 
-async def run_bot():
-    conn = init_db()
-    ws_url = f"wss://stream.binance.com:9443/ws/{SYMBOL.lower()}@aggTrade"
-    base_code = 882553
+# ---------------------------------------------------------------- vòng lặp chính
+def resolve_pending(db, candles):
+    by_time = {t: c for t, c, _ in candles}
+    rows = db.execute(
+        "SELECT id, side, entry, resolve_open_time FROM signals WHERE result IS NULL"
+    ).fetchall()
+    for sid, side, entry, resolve_t in rows:
+        exit_price = by_time.get(resolve_t)
+        if exit_price is None:
+            if resolve_t < candles[0][0]:  # quá cũ, không còn dữ liệu để chấm
+                db.execute("UPDATE signals SET result='DRAW' WHERE id=?", (sid,))
+                db.commit()
+            continue
+        if exit_price == entry:
+            result = "DRAW"
+        elif (side == "BUY") == (exit_price > entry):
+            result = "WIN"
+        else:
+            result = "LOSS"
+        db.execute(
+            "UPDATE signals SET exit_price=?, result=? WHERE id=?",
+            (exit_price, result, sid),
+        )
+        db.commit()
+        icon = {"WIN": "✅ THẮNG", "LOSS": "❌ THUA", "DRAW": "➖ HÒA"}[result]
+        tg_send(
+            f"{icon} | {side} {SYMBOL}\n"
+            f"Vào: {entry:,.2f} → Chốt: {exit_price:,.2f} "
+            f"({(exit_price - entry) / entry * 100:+.3f}%)\n\n{stats_text(db)}"
+        )
 
-    prices = []
-    vols = []
-    bucket_vol = 0.0
-    last_slot = None
 
-    async with aiohttp.ClientSession() as session:
-        init_px = await fetch_current_price(session)
-        prices = [init_px] * 15
-        vols = [1.0] * 10
+def main():
+    if not TOKEN or not CHAT_ID:
+        log.warning("Thiếu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID: bot sẽ chỉ in ra console.")
+    db = db_connect()
+    last_processed = None
+    tg_send(f"🤖 Bot đã khởi động ({SYMBOL}, {INTERVAL}).\n{DISCLAIMER}")
 
-        while True:
-            try:
-                async with session.ws_connect(ws_url, heartbeat=20) as ws:
-                    async for msg in ws:
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            continue
-                        data = json.loads(msg.data)
-                        px = float(data["p"])
-                        qty = float(data["q"])
-                        ts_sec = int(data["T"]) // 1000
-                        slot_id = ts_sec // CYCLE_SEC
+    while True:
+        try:
+            candles = fetch_closed_candles()
+            latest_t, latest_close, latest_vol = candles[-1]
 
-                        if last_slot is None:
-                            last_slot = slot_id
+            if latest_t != last_processed:
+                last_processed = latest_t
+                resolve_pending(db, candles)
 
-                        if slot_id > last_slot:
-                            prices.append(px)
-                            prices = prices[-60:]
-                            vols.append(bucket_vol)
-                            vols = vols[-30:]
+                closes = [c for _, c, _ in candles]
+                side, ind = decide(closes)
+                log.info("nến %s close=%.2f rsi=%s -> %s", latest_t, latest_close,
+                         f"{ind['rsi']:.1f}" if ind["rsi"] else None, side)
 
-                            await settle_and_open(
-                                session, conn, slot_id, px, prices, vols, base_code
-                            )
-                            bucket_vol = 0.0
-                            last_slot = slot_id
+                if side:
+                    resolve_t = latest_t + HORIZON * INTERVAL_MS
+                    try:
+                        db.execute(
+                            "INSERT INTO signals (candle_open_time, side, entry, rsi, resolve_open_time)"
+                            " VALUES (?,?,?,?,?)",
+                            (latest_t, side, latest_close, ind["rsi"], resolve_t),
+                        )
+                        db.commit()
+                    except sqlite3.IntegrityError:
+                        pass  # đã xử lý nến này rồi
+                    else:
+                        emoji = "🟢" if side == "BUY" else "🔴"
+                        tg_send(
+                            f"{emoji} TÍN HIỆU {side} | {SYMBOL} | khung {INTERVAL}\n"
+                            f"Giá vào: {latest_close:,.2f}\n"
+                            f"RSI: {ind['rsi']:.1f} | EMA9: {ind['ema9']:,.2f} | "
+                            f"EMA21: {ind['ema21']:,.2f}\n"
+                            f"MACD hist: {ind['macd_hist']:+.2f} | Vol: {latest_vol:.2f}\n"
+                            f"Sẽ chấm kết quả sau {HORIZON} nến.\n\n{DISCLAIMER}"
+                        )
 
-                        bucket_vol += qty
-            except Exception as e:
-                print(f"[WS reconnect] {e}")
-                await asyncio.sleep(3)
+            tg_poll_commands()
+        except requests.RequestException as e:
+            log.error("Lỗi mạng/Binance: %s", e)
+        except KeyboardInterrupt:
+            log.info("Dừng bot.")
+            sys.exit(0)
+        except Exception:  # noqa: BLE001
+            log.exception("Lỗi không mong đợi")
+        time.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":
-    asyncio.run(run_bot())
+    main()
