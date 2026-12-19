@@ -12,9 +12,9 @@ SYMBOL = "BTCUSDT"
 CYCLE_SEC = 30
 STAKE = 1.0
 PAYOUT_RATE = 0.95
-BANNER_BUY = "https://example.com/banner_buy.jpg"
-BANNER_SELL = "https://example.com/banner_sell.jpg"
-BANNER_WAIT = "https://example.com/banner_wait.jpg"
+BANNER_BUY = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
+BANNER_SELL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
+BANNER_WAIT = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSHYADG33DX_2Bn0ee0QcCUgqUnii9TTkiNq8U2BHOT2CdOfi-8RrsfmTqv&s=10"
 VN_TZ = timezone(timedelta(hours=7))
 
 
