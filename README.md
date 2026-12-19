@@ -5,8 +5,8 @@ from datetime import datetime, timezone, timedelta
 import aiohttp
 
 BOT_TOKEN = "9222742975:AAEfJ3QaK6ejwTh4X2PM_ZExUuG-pQJ3n-U"
-CHAT_ID = "@your_channel_or_chat_id"  # hoặc -100xxxxxxxxxx
-BASE_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+CHAT_ID = "@AIMRZERO_BOT"  # hoặc -100xxxxxxxxxx
+BASE_URL = f"https://api.telegram.org/bot9222742975:AAEfJ3QaK6ejwTh4X2PM_ZExUuG-pQJ3n-U/getMe"
 
 SYMBOL = "BTCUSDT"
 CYCLE_SEC = 30
